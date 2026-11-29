@@ -44,7 +44,6 @@ type Ring struct {
 	mu    sync.RWMutex
 	nodes map[string]*node
 	ring  []vnode
-	total atomic.Int64 // assigned keys across all nodes
 }
 
 // New returns an empty ring.
@@ -91,7 +90,7 @@ func (r *Ring) Add(name string) error {
 	return nil
 }
 
-// Remove deletes a node and its virtual nodes. Load counted on it is dropped.
+// Remove deletes a node and its virtual nodes. Outstanding release funcs stay safe to call.
 func (r *Ring) Remove(name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -107,7 +106,6 @@ func (r *Ring) Remove(name string) error {
 		}
 	}
 	r.ring = kept
-	r.total.Add(-n.load.Swap(0))
 	return nil
 }
 
@@ -178,7 +176,11 @@ func (r *Ring) capacity(healthy int) int64 {
 	if r.cfg.LoadFactor < 1 || healthy == 0 {
 		return math.MaxInt64
 	}
-	avg := float64(r.total.Load()+1) / float64(healthy)
+	var total int64
+	for _, n := range r.nodes {
+		total += n.load.Load()
+	}
+	avg := float64(total+1) / float64(healthy)
 	return int64(math.Ceil(avg * r.cfg.LoadFactor))
 }
 
@@ -213,10 +215,9 @@ func (r *Ring) Acquire(key string) (string, func(), error) {
 				break
 			}
 			if n.load.CompareAndSwap(cur, cur+1) {
-				r.total.Add(1)
 				var once sync.Once
 				return n.name, func() {
-					once.Do(func() { n.load.Add(-1); r.total.Add(-1) })
+					once.Do(func() { n.load.Add(-1) })
 				}, nil
 			}
 		}
